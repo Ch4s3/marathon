@@ -7,6 +7,9 @@ mod Marathon.Adapters.Smtp do
 
   import Marathon.Address
 
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+
   pfn addr_only(a) do a.address end
 
   -- RFC 5321 §4.5.2: a line consisting of a single "." must be escaped to ".."
@@ -55,6 +58,149 @@ mod Marathon.Adapters.Smtp do
       rcpt_to:   rcpts,
       data:      build_data(email)
     }
+  end
+
+  doc "Base64-encode the username/password for AUTH LOGIN's two-step challenge/response."
+  fn auth_login_commands(user : String, pass : String) do
+    { user_b64: Base64.encode(Bytes.from_string(user)), pass_b64: Base64.encode(Bytes.from_string(pass)) }
+  end
+
+  -- Local error-type-to-String mappers so the handshake below can use `let?`
+  -- Result-propagation sugar: `let?` requires the RHS's Err type to already
+  -- match the enclosing function's Err type, so each SocketError/TlsError
+  -- must be mapped to String *before* the `let?` line (via Result.map_err),
+  -- not inside a `match` after the fact.
+  pfn sock(r) do Result.map_err(r, fn e -> "smtp: " ++ Socket.error_message(e)) end
+  pfn tls(r, prefix : String) do Result.map_err(r, fn e -> "smtp: " ++ prefix ++ Tls.error_to_string(e)) end
+
+  -- ── Command-sequence layer: generic over `io`, not hardcoded to Tls ────
+  --
+  -- `io` is a record of two functions — `read : (Int) -> Result(String, String)`
+  -- and `write : (String) -> Result((), String)` — that close over whatever
+  -- transport is actually in use (a live Tls.TlsConn in production, or an
+  -- in-memory scripted fake in tests; see test/marathon_test.march's
+  -- `fake_conn_io`). Keeping this layer transport-agnostic means the EHLO/
+  -- AUTH LOGIN/MAIL FROM/RCPT TO/DATA command sequence itself — the part
+  -- worth covering — can be exercised without opening a real TLS socket.
+  --
+  -- (Earlier this layer called Tls.read/Tls.write directly and tests drove
+  -- it via a real in-process TLS server on a spawned task. That hit a
+  -- genuine March runtime bug: runtime/march_tls.c's SSL_CTX*/SSL* handles
+  -- are returned via `make_ok_int` without the `(n<<1)|1` tagging every
+  -- other Int-returning builtin uses [contrast runtime/march_http.c's
+  -- march_tcp_listen/march_tcp_accept], so the raw pointer bit-pattern
+  -- gets corrupted when read back as a March Int and passed to the next
+  -- Tls builtin — reproducing as a deterministic SIGSEGV in Tls.write right
+  -- after a successful handshake, even single-threaded. That's a compiler/
+  -- runtime bug outside this library's scope to fix, so the fake-server
+  -- coverage strategy was redesigned around it instead of waiting on it.)
+
+  doc "Read one SMTP response line via `io.read` and check its 3-digit status code is `expected`. SMTP multi-line responses use \"250-text\\r\\n...250 text\\r\\n\" (dash on all but the last line); a single chunk read is sufficient here since submission servers send each response in one TCP segment in practice — a stricter implementation would loop until a line starting with \"<code> \" (space, not dash) is seen. Flagged as a known simplification."
+  fn check_response(io, expected : String) : Result((), String) do
+    let? line = io.read(4096)
+    if String.starts_with(line, expected) do Ok(())
+    else Err("smtp: expected " ++ expected ++ ", got: " ++ line)
+    end
+  end
+
+  doc "Send one SMTP command line (CRLF-terminated) via `io.write`."
+  fn send_cmd(io, cmd : String) : Result((), String) do
+    io.write(cmd ++ "\r\n")
+  end
+
+  doc "Send a RCPT TO command for each recipient, checking for a 250 after each."
+  fn send_rcpts(io, rcpts : List(String)) : Result((), String) do
+    match rcpts do
+    Nil -> Ok(())
+    Cons(r, rest) ->
+      let? _ = send_cmd(io, "RCPT TO:<" ++ r ++ ">")
+      let? _ = check_response(io, "250")
+      send_rcpts(io, rest)
+    end
+  end
+
+  doc "MAIL FROM / RCPT TO* / DATA / <payload> — the envelope-delivery tail of the handshake, once EHLO+AUTH have succeeded."
+  fn send_envelope(io, env) : Result(String, String) do
+    let? _ = send_cmd(io, "MAIL FROM:<" ++ env.mail_from ++ ">")
+    let? _ = check_response(io, "250")
+    let? _ = send_rcpts(io, env.rcpt_to)
+    let? _ = send_cmd(io, "DATA")
+    let? _ = check_response(io, "354")
+    let? _ = io.write(env.data)
+    let? _ = check_response(io, "250")
+    Ok("smtp")
+  end
+
+  doc "EHLO / AUTH LOGIN / <envelope> — the post-STARTTLS command sequence, generic over `io` (see the module-level note above)."
+  fn deliver_over_tls(io, cfg, env) : Result(String, String) do
+    let auth = auth_login_commands(cfg.user, cfg.pass)
+    let? _ = send_cmd(io, "EHLO localhost")
+    let? _ = check_response(io, "250")
+    let? _ = send_cmd(io, "AUTH LOGIN")
+    let? _ = check_response(io, "334")
+    let? _ = send_cmd(io, auth.user_b64)
+    let? _ = check_response(io, "334")
+    let? _ = send_cmd(io, auth.pass_b64)
+    let? _ = check_response(io, "235")
+    send_envelope(io, env)
+  end
+
+  -- Wrap a live Tls.TlsConn as an `io` record (read/write closing over
+  -- `conn`, errors mapped to String) for deliver_over_tls/send_envelope.
+  pfn tls_io(conn) do
+    {
+      read:  fn max_bytes -> tls(Tls.read(conn, max_bytes), "read failed: "),
+      write: fn data -> tls(Tls.write(conn, data), "write failed: ")
+    }
+  end
+
+  -- Build the client TLS config. cfg.ca_file is an Option(String): None
+  -- verifies against the system default trust store (real production use);
+  -- Some(path) trusts a specific CA/self-signed cert instead — the escape
+  -- hatch a private SMTP relay (or a test fixture) needs, using
+  -- SSL_CTX_load_verify_locations under the hood rather than any env-var
+  -- (SSL_CERT_FILE is unreliable across OpenSSL/LibreSSL builds).
+  pfn client_tls_config(cfg) do
+    match cfg.ca_file do
+    None    -> Tls.default_client_config()
+    Some(p) -> Tls.TlsConfig("", "", p, ["http/1.1"], Tls.Tls12, true)
+    end
+  end
+
+  pfn deliver_over_fd(fd, cfg, env) : Result(String, String) do
+    let? _greeting = sock(Socket.recv(fd, 4096))
+    let? _ = sock(Socket.write(fd, "EHLO localhost\r\n"))
+    let? _ehlo_resp = sock(Socket.recv(fd, 4096))
+    let? _ = sock(Socket.write(fd, "STARTTLS\r\n"))
+    let? _starttls_resp = sock(Socket.recv(fd, 4096))
+    let? ctx = tls(Tls.client_ctx(client_tls_config(cfg)), "tls ctx: ")
+    let? conn = tls(Tls.connect(fd, ctx, cfg.host), "tls handshake: ")
+    let result = deliver_over_tls(tls_io(conn), cfg, env)
+    Tls.close(conn)
+    result
+  end
+
+  doc """
+  Deliver an Email over real SMTP: connect, EHLO, STARTTLS, AUTH LOGIN,
+  MAIL FROM, RCPT TO (one per recipient incl. Bcc), DATA. cfg.host must be
+  non-empty. cfg.ca_file: Option(String) — None trusts the system default CA
+  store (the normal production case); Some(path) trusts a specific CA/
+  self-signed cert instead (private relays, or tests against a fake server).
+  Returns Ok("smtp") on success, Err(reason) otherwise.
+  """
+  fn deliver(email, cfg) do
+    if String.byte_size(cfg.host) == 0 do
+      Err("smtp: cfg.host not set")
+    else
+      let env = build_envelope(email)
+      match Socket.connect(cfg.host, cfg.port) do
+      Err(e) -> Err("smtp: " ++ Socket.error_message(e))
+      Ok(fd) ->
+        let result = deliver_over_fd(fd, cfg, env)
+        Socket.close(fd)
+        result
+      end
+    end
   end
 
 end

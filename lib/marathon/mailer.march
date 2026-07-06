@@ -10,12 +10,14 @@ mod Marathon.Mailer do
 
   import Marathon.Adapters.Mailgun
   import Marathon.Adapters.Local
+  import Marathon.Adapters.Smtp
 
-doc "Deliver an Email via the named adapter (\"local\" | \"mailgun\") with its config record. Callers own reading their own env vars / config into `cfg` — see each adapter's `deliver` doc for its expected cfg shape."
+doc "Deliver an Email via the named adapter (\"local\" | \"mailgun\" | \"smtp\") with its config record. Callers own reading their own env vars / config into `cfg` — see each adapter's `deliver` doc for its expected cfg shape."
 fn deliver(email, adapter_name, cfg) do
   match adapter_name do
   "local"   -> Marathon.Adapters.Local.deliver(email, cfg)
   "mailgun" -> Marathon.Adapters.Mailgun.deliver(email, cfg)
+  "smtp"    -> Marathon.Adapters.Smtp.deliver(email, cfg)
   other     -> Err("Mailer: unrecognized adapter: " ++ other)
   end
 end
