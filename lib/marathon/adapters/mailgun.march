@@ -5,11 +5,11 @@
 -- Provider-specific but self-contained — part of the future mail library.
 mod Marathon.Adapters.Mailgun do
 
-  needs IO.NetConnect       -- via HttpClient.Client (the TCP socket under TLS)
-  needs IO.NetConnect.TLS   -- via HttpClient.Client (the HTTPS POST)
+  needs IO.NetConnect       -- via Marathon.HttpClient (the TCP socket under TLS)
+  needs IO.NetConnect.TLS   -- via Marathon.HttpClient (the HTTPS POST)
 
   import Marathon.Address
-  import HttpClient.Client
+  import Marathon.HttpClient
 
 doc "Turn an Email + config ({base, domain, key}) into Mailgun's HTTP request parts: { url, auth, body }. url is {base}/v3/{domain}/messages; auth is HTTP Basic for 'api:<key>'; body is the urlencoded message form (from/to/subject/text/html + optional cc/bcc/Reply-To). Pure — no network."
 fn build_request(email, cfg) do
@@ -37,7 +37,7 @@ fn validate(email) do
   end
 end
 
-doc "Send an Email via Mailgun's HTTP API over march's native HTTPS client (HttpClient.Client — no more curl shell-out, now that compiled TLS works). Returns Ok(response body incl. the message id) on a 2xx, else Err with Mailgun's message. Success is gated on the real HTTP status code, not on the body happening to contain \"id\"; the api key rides the Authorization header, never the returned error string. build_request stays the pure, tested core; only the transport differs."
+doc "Send an Email via Mailgun's HTTP API over march's native HTTPS client (Marathon.HttpClient — no more curl shell-out, now that compiled TLS works). Returns Ok(response body incl. the message id) on a 2xx, else Err with Mailgun's message. Success is gated on the real HTTP status code, not on the body happening to contain \"id\"; the api key rides the Authorization header, never the returned error string. build_request stays the pure, tested core; only the transport differs."
 fn deliver(email, cfg) do
   match validate(email) do
   Err(why) -> Err("mailgun: " ++ why)
@@ -45,7 +45,7 @@ fn deliver(email, cfg) do
     let r = build_request(email, cfg)
     let headers = [("Authorization", r.auth),
                    ("Content-Type", "application/x-www-form-urlencoded")]
-    match HttpClient.Client.request("POST", r.url, headers, r.body) do
+    match Marathon.HttpClient.request("POST", r.url, headers, r.body) do
     Err(e)    -> Err("mailgun: " ++ e)
     Ok(resp)  ->
       if resp.status >= 200 && resp.status < 300 do Ok(resp.body)

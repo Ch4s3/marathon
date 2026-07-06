@@ -14,6 +14,7 @@ mod Marathon.Test do
   import Marathon.Adapters.Local
   import Marathon.Adapters.Smtp
   import Marathon.Mailer
+  import Marathon.HttpClient
 
 describe "Mail.Address.format" do
 
@@ -449,6 +450,101 @@ describe "Mail.Mailer.deliver adapter dispatch" do
     Ok(_)    -> assert false
     Err(msg) -> assert (String.contains(msg, "mailgun: no body"))
     end
+  end
+
+end
+
+describe "Marathon.HttpClient.build_request" do
+
+  test "builds a request line + headers + Content-Length + body" do
+    let req = Marathon.HttpClient.build_request("POST", "/v3/d/messages", "api.mailgun.net",
+      [("Authorization", "Basic xyz")], "a=1")
+    Test.assert_true(String.contains(req, "POST /v3/d/messages HTTP/1.1\r\n"), "request line")
+    Test.assert_true(String.contains(req, "Host: api.mailgun.net\r\n"), "host header")
+    Test.assert_true(String.contains(req, "Authorization: Basic xyz\r\n"), "custom header")
+    Test.assert_true(String.contains(req, "Content-Length: 3\r\n"), "content-length matches body size")
+    Test.assert_true(String.contains(req, "Connection: close\r\n"), "connection close")
+    Test.assert_true(String.ends_with(req, "\r\n\r\na=1"), "body appended verbatim after blank line")
+  end
+
+  test "strips CR/LF from method/path/host/header values (injection guard)" do
+    let req = Marathon.HttpClient.build_request("GET", "/x\r\nEvil: 1", "host\r\n",
+      [("H\r\n", "v\r\nEvil")], "")
+    -- CR/LF are deleted (not just escaped), so no attacker-controlled value can
+    -- ever introduce a NEW \r\n-terminated line into the raw request.
+    Test.assert_eq_int(List.length(String.split(req, "\r\n")), 7, "no extra CRLF-delimited lines introduced")
+    Test.assert_true(String.contains(req, "/xEvil: 1"), "CR/LF deleted, not preserved, from the path")
+  end
+
+end
+
+describe "Marathon.HttpClient.parse_status" do
+
+  test "parses the status code from a normal status line" do
+    Test.assert_eq_int(Marathon.HttpClient.parse_status("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), 200, "200")
+  end
+
+  test "parses a status code with no reason phrase" do
+    Test.assert_eq_int(Marathon.HttpClient.parse_status("HTTP/1.1 204\r\n\r\n"), 204, "204 no reason phrase")
+  end
+
+  test "returns 0 for a malformed status line" do
+    Test.assert_eq_int(Marathon.HttpClient.parse_status("garbage"), 0, "malformed")
+  end
+
+end
+
+describe "Marathon.HttpClient.response_body / header_value" do
+
+  test "extracts the body after the header/body CRLFCRLF separator" do
+    Test.assert_eq_str(Marathon.HttpClient.response_body("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"),
+      "hello", "body extracted")
+  end
+
+  test "returns empty body when there's no separator" do
+    Test.assert_eq_str(Marathon.HttpClient.response_body("no separator here"), "", "no body")
+  end
+
+  test "looks up a header case-insensitively" do
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}"
+    Test.assert_eq_str(Marathon.HttpClient.header_value(raw, "content-type"), "application/json", "found")
+    Test.assert_eq_str(Marathon.HttpClient.header_value(raw, "x-missing"), "", "absent header is empty")
+  end
+
+end
+
+describe "Marathon.HttpClient.finalize" do
+
+  test "enforces Content-Length: a short body is an Err" do
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi"
+    let r = Marathon.HttpClient.finalize("GET", raw, true)
+    let _ = Test.assert_err(r, "truncated body rejected")
+    Test.assert_true(true, "ok")
+  end
+
+  test "a HEAD response never has a body regardless of the raw bytes" do
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    let resp = Test.assert_ok(Marathon.HttpClient.finalize("HEAD", raw, true), "HEAD ok")
+    Test.assert_eq_str(resp.body, "", "no body for HEAD")
+    Test.assert_eq_int(resp.status, 200, "status still parsed")
+  end
+
+  test "rejects Transfer-Encoding: chunked as unsupported" do
+    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nsomething"
+    let _ = Test.assert_err(Marathon.HttpClient.finalize("GET", raw, true), "chunked rejected")
+    Test.assert_true(true, "ok")
+  end
+
+  test "a close-delimited body with a clean EOF is Ok" do
+    let raw = "HTTP/1.1 200 OK\r\n\r\nbody-until-close"
+    let resp = Test.assert_ok(Marathon.HttpClient.finalize("GET", raw, true), "clean close ok")
+    Test.assert_eq_str(resp.body, "body-until-close", "full body kept")
+  end
+
+  test "a close-delimited body without a clean EOF is Err" do
+    let raw = "HTTP/1.1 200 OK\r\n\r\npartial"
+    let _ = Test.assert_err(Marathon.HttpClient.finalize("GET", raw, false), "non-clean close rejected")
+    Test.assert_true(true, "ok")
   end
 
 end

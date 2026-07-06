@@ -154,7 +154,8 @@ dropping mail.
   (`march file.march`, or `march test`). **Do not rely on the `"smtp"`
   adapter from a compiled app until this upstream bug is fixed.** The
   `"local"` and `"mailgun"` adapters are unaffected (Mailgun goes over
-  `HttpClient.Client`, not `Tls.write` directly).
+  `Marathon.HttpClient`, an internal HTTP/1.1-over-TLS client, not `Tls.write`
+  directly).
 - **Two SMTP code paths have no automated coverage:** `deliver_over_fd` (the
   thin transport-wrapping glue: `Socket.connect` → plaintext `EHLO`/`STARTTLS`
   → `Tls.client_ctx`/`Tls.connect`) and `client_tls_config`'s `Some(ca_file)`

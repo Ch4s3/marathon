@@ -7,4 +7,3 @@ author = ""
 license = ""
 
 [deps]
-http_client = { path = "/Users/80197052/code/http_client" }

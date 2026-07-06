@@ -1,0 +1,238 @@
+-- Native HTTP/1.1-over-TLS client. Replaces the curl shell-out now that march's
+-- compiled TLS client works (the tls_write codegen bug is fixed upstream). march's
+-- high-level HttpClient/HttpTransport still don't link natively (they need an
+-- `http_fetch` builtin that only exists on the js/interpreter path), so this builds
+-- the request+response directly over the `Tls` module's connect/write/read.
+--
+-- Framing: sends `Connection: close`; reads to EOF collecting chunks (O(n), joined
+-- once). Completeness is enforced — a Content-Length short of the received body, a
+-- non-clean close on a close-delimited body, or `Transfer-Encoding: chunked` all
+-- return Err rather than silently handing back a truncated/mis-framed payload.
+-- Provider-agnostic; the pure codec is unit-tested. Internal to marathon — used by
+-- the Mailgun adapter's HTTPS transport.
+mod Marathon.HttpClient do
+
+  needs IO.NetConnect       -- tcp_connect (the plain TCP socket under the TLS)
+  needs IO.NetConnect.TLS   -- Tls.client_ctx / connect / read / write
+
+-- ── Pure request/response codec ──────────────────────────────────────────
+
+-- Strip CR/LF so an attacker-influenced path/header value can't inject extra
+-- request lines or headers into the raw HTTP/1.1 stream (request smuggling). A
+-- legitimate request-target or header field never contains a raw CR or LF.
+pfn strip_crlf(s) do String.replace_all(String.replace_all(s, "\r", ""), "\n", "") end
+
+pfn header_lines_go(headers, acc) do
+  match headers do
+  Nil                -> acc
+  Cons((n, v), rest) -> header_lines_go(rest, acc ++ strip_crlf(n) ++ ": " ++ strip_crlf(v) ++ "\r\n")
+  end
+end
+
+pfn header_lines(headers) do header_lines_go(headers, "") end
+
+doc "Build a raw HTTP/1.1 request. `headers` is a list of (name, value) pairs; Host, Content-Length (byte size of body) and Connection: close are added automatically. Method/path/host/header names+values are CR/LF-stripped to prevent header injection; the body is sent verbatim. Pure."
+fn build_request(method, path, host, headers, body) do
+  let req_line = strip_crlf(method) ++ " " ++ strip_crlf(path) ++ " HTTP/1.1\r\n"
+  let host_hdr = "Host: " ++ strip_crlf(host) ++ "\r\n"
+  let clen_hdr = "Content-Length: " ++ int_to_string(String.byte_size(body)) ++ "\r\n"
+  req_line ++ host_hdr ++ header_lines(headers) ++ clen_hdr ++ "Connection: close\r\n\r\n" ++ body
+end
+
+-- Isolate the status-code token from the text after "HTTP/x.y ": it is the run
+-- up to the next space (normal "200 OK") or, when the reason phrase is absent
+-- ("204\r\n"), up to the CR. Split-based rather than char-recursive: a recursive
+-- `acc ++ char` accumulator miscompiles here (returns only the first char).
+pfn before_space(s) do
+  match String.split_first(s, " ") do
+  Some((tok, _)) -> tok
+  None           -> s
+  end
+end
+
+pfn before_cr(s) do
+  match String.split_first(s, "\r") do
+  Some((tok, _)) -> tok
+  None           -> s
+  end
+end
+
+doc "Parse the numeric status code from a raw response's status line (\"HTTP/1.1 200 OK\" -> 200). Robust to a missing reason phrase (\"HTTP/1.1 204\\r\\n\" -> 204). 0 if malformed. Pure."
+fn parse_status(raw) do
+  match String.split_first(raw, " ") do
+  None            -> 0
+  Some((_, rest)) ->
+    match string_to_int(before_cr(before_space(rest))) do
+    Some(n) -> n
+    None    -> 0
+    end
+  end
+end
+
+doc "The response body — everything after the first CRLF-CRLF (header/body separator). \"\" if there is no separator. Pure. NOTE: this is the raw wire body; `request` applies Content-Length/chunked framing on top."
+fn response_body(raw) do
+  match String.split_first(raw, "\r\n\r\n") do
+  Some((_, body)) -> body
+  None            -> ""
+  end
+end
+
+pfn header_scan(lines, target) do
+  match lines do
+  Nil -> ""
+  Cons(line, rest) ->
+    match String.split_first(line, ":") do
+    None         -> header_scan(rest, target)
+    Some((n, v)) -> if String.to_lowercase(String.trim(n)) == target do String.trim(v) else header_scan(rest, target) end
+    end
+  end
+end
+
+doc "Case-insensitive lookup of a response header value (\"\" if absent). Pure."
+fn header_value(raw, name) do
+  let head = match String.split_first(raw, "\r\n\r\n") do
+             Some((h, _)) -> h
+             None         -> raw
+             end
+  header_scan(String.split(head, "\r\n"), String.to_lowercase(name))
+end
+
+-- Turn a raw response + how it ended (clean EOF vs mid-stream error) into a
+-- {status, body} result, enforcing completeness. HEAD has no body by definition.
+doc "Frame a raw response into Ok({status, body}) or Err. Enforces Content-Length (short body -> Err), rejects Transfer-Encoding: chunked (unsupported -> Err, never silent framing bytes), and for a close-delimited body requires a clean EOF. Pure."
+fn finalize(method, raw, clean) do
+  let status = parse_status(raw)
+  if method == "HEAD" do
+    Ok({ status: status, body: "" })
+  else
+    let body_raw = response_body(raw)
+    if String.contains(String.to_lowercase(header_value(raw, "transfer-encoding")), "chunked") do
+      Err("http: chunked transfer-encoding not supported (status " ++ int_to_string(status) ++ ")")
+    else
+      match string_to_int(String.trim(header_value(raw, "content-length"))) do
+      Some(n) ->
+        if String.byte_size(body_raw) < n do
+          Err("http: truncated response (" ++ int_to_string(String.byte_size(body_raw)) ++ "/" ++ int_to_string(n) ++ " bytes)")
+        else
+          Ok({ status: status, body: String.slice_bytes(body_raw, 0, n) })
+        end
+      None ->
+        if clean do Ok({ status: status, body: body_raw })
+        else Err("http: connection closed before response completed") end
+      end
+    end
+  end
+end
+
+-- ── TLS IO ───────────────────────────────────────────────────────────────
+
+-- Read the whole response into a chunk list; return (chunks_reversed, clean_eof).
+-- clean_eof is true only if the peer signalled a clean close (Ok("")); a mid-stream
+-- Tls.read error returns false so finalize can reject an unverifiable/partial body.
+pfn read_chunks(conn, acc) do
+  match Tls.read(conn, 65536) do
+  Err(_)    -> (acc, false)
+  Ok(chunk) -> if String.byte_size(chunk) == 0 do (acc, true) else read_chunks(conn, Cons(chunk, acc)) end
+  end
+end
+
+-- Join once (O(n)) rather than acc ++ chunk per read (O(n^2)).
+pfn read_raw(conn) do
+  match read_chunks(conn, Nil) do
+  (rev, clean) -> (String.join(List.reverse(rev), ""), clean)
+  end
+end
+
+pfn path_or_root(path, query) do
+  let p = if String.byte_size(path) == 0 do "/" else path end
+  if String.byte_size(query) > 0 do p ++ "?" ++ query else p end
+end
+
+-- Plain HTTP over raw TCP (for http:// — the registry client's --insecure/local-dev
+-- path). Uses tcp_recv_http, which reads a complete Content-Length-framed response.
+pfn send_plain(method, host, port, full_path, headers, body) do
+  match tcp_connect(host, port) do
+  Err(m) -> Err("http: connect " ++ host ++ ":" ++ int_to_string(port) ++ ": " ++ m)
+  Ok(fd) ->
+    match tcp_send_all(fd, build_request(method, full_path, host, headers, body)) do
+    Err(e) -> do
+      tcp_close(fd)
+      Err("http: write failed: " ++ e)
+    end
+    Ok(_) ->
+      match tcp_recv_http(fd, 16777216) do
+      Err(e) -> do
+        tcp_close(fd)
+        Err("http: read failed: " ++ e)
+      end
+      Ok(raw) -> do
+        tcp_close(fd)
+        finalize(method, raw, true)
+      end
+      end
+    end
+  end
+end
+
+-- Send the request over an established TLS connection, read the response, tear down.
+pfn send_over(conn, fd, method, full_path, host, headers, body) do
+  let req = build_request(method, full_path, host, headers, body)
+  match Tls.write(conn, req) do
+  Err(e) -> do
+    Tls.close(conn)
+    tcp_close(fd)
+    Err("http: write failed: " ++ Tls.error_to_string(e))
+  end
+  Ok(_) -> do
+    match read_raw(conn) do
+    (raw, clean) -> do
+      Tls.close(conn)
+      tcp_close(fd)
+      finalize(method, raw, clean)
+    end
+    end
+  end
+  end
+end
+
+-- Establish TLS and send over it (https://).
+pfn send_tls(method, host, port, full_path, headers, body) do
+  match Tls.client_ctx(Tls.default_client_config()) do
+  Err(e) -> Err("http: tls ctx: " ++ Tls.error_to_string(e))
+  Ok(ctx) ->
+    match tcp_connect(host, port) do
+    Err(m) -> Err("http: connect " ++ host ++ ":" ++ int_to_string(port) ++ ": " ++ m)
+    Ok(fd) ->
+      match Tls.connect(fd, ctx, host) do
+      Err(e) -> do
+        tcp_close(fd)
+        Err("http: handshake: " ++ Tls.error_to_string(e))
+      end
+      Ok(conn) -> send_over(conn, fd, method, full_path, host, headers, body)
+      end
+    end
+  end
+end
+
+doc "Send an HTTP(S) request. `url` is a full http:// or https:// URL (host + optional :port, default 443 for https / 80 for http); `headers` is a list of (name, value) pairs; `body` is the request body (\"\" for none). https:// goes over native TLS; http:// over raw TCP (local/dev). Returns Ok({status, body}) — status is the HTTP status code, body the response body — where a 4xx/5xx is still Ok (the request completed). Returns Err on a transport/TLS failure OR an incomplete/mis-framed response (truncated body, unsupported chunked encoding, or a non-clean close)."
+fn request(method, url, headers, body) do
+  match Uri.parse(url) do
+  URI(scheme, host, port_opt, path, query, _) ->
+    let full_path = path_or_root(path, query)
+    if scheme == "http" do
+      let port = match port_opt do
+                 Some(p) -> p
+                 None    -> 80
+                 end
+      send_plain(method, host, port, full_path, headers, body)
+    else
+      let port = match port_opt do
+                 Some(p) -> p
+                 None    -> 443
+                 end
+      send_tls(method, host, port, full_path, headers, body)
+    end
+  end
+end
+
+end
