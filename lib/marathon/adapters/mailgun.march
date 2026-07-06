@@ -28,10 +28,13 @@ end
 
 doc "Validate an Email is sendable BEFORE hitting Mailgun (review finding #6/#7): at least one recipient and at least one body (text or html). Ok(()) or Err(\"no recipient\" | \"no body\")."
 fn validate(email) do
-  if List.length(email.to) == 0 do Err("no recipient")
-  else if String.byte_size(email.text_body) == 0 && String.byte_size(email.html_body) == 0 do Err("no body")
-  else Ok(())
-  end end
+  let no_recipient = List.length(email.to) == 0
+  let no_body = String.byte_size(email.text_body) == 0 && String.byte_size(email.html_body) == 0
+  match (no_recipient, no_body) do
+  (true, _) -> Err("no recipient")
+  (_, true) -> Err("no body")
+  (_, _)    -> Ok(())
+  end
 end
 
 doc "Send an Email via Mailgun's HTTP API over march's native HTTPS client (HttpClient.Client — no more curl shell-out, now that compiled TLS works). Returns Ok(response body incl. the message id) on a 2xx, else Err with Mailgun's message. Success is gated on the real HTTP status code, not on the body happening to contain \"id\"; the api key rides the Authorization header, never the returned error string. build_request stays the pure, tested core; only the transport differs."
