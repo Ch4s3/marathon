@@ -1,0 +1,60 @@
+-- SMTP adapter: a real RFC 5321 client (no vendor HTTP API dependency).
+-- build_envelope is PURE (headers + dot-stuffed body, no sockets) so it's
+-- unit-tested without a network, mirroring Adapters.Mailgun.build_request.
+-- deliver (Task 4) performs the actual EHLO/STARTTLS/AUTH/MAIL FROM/RCPT TO/DATA
+-- handshake.
+mod Marathon.Adapters.Smtp do
+
+  import Marathon.Address
+
+  pfn addr_only(a) do a.address end
+
+  -- RFC 5321 §4.5.2: a line consisting of a single "." must be escaped to ".."
+  -- so it isn't mistaken for the DATA-terminating "\r\n.\r\n" sequence.
+  pfn dot_stuff(body : String) : String do
+    let lines = String.split(body, "\n")
+    let stuffed = List.map(lines, fn line ->
+      match line == "." do
+      true  -> ".."
+      false -> line
+      end)
+    String.join(stuffed, "\r\n")
+  end
+
+  pfn header_line(name : String, value : String) : String do
+    name ++ ": " ++ value ++ "\r\n"
+  end
+
+  pfn cc_header(email) : String do
+    match List.length(email.cc) == 0 do
+    true  -> ""
+    false -> header_line("Cc", String.join(List.map(email.cc, fn a -> Marathon.Address.format(a)), ", "))
+    end
+  end
+
+  pfn to_header(email) : String do
+    header_line("To", String.join(List.map(email.to, fn a -> Marathon.Address.format(a)), ", "))
+  end
+
+  pfn build_data(email) : String do
+    let headers =
+      header_line("From", Marathon.Address.format(email.from)) ++
+      to_header(email) ++
+      cc_header(email) ++
+      header_line("Subject", email.subject) ++
+      header_line("MIME-Version", "1.0") ++
+      header_line("Content-Type", "text/plain; charset=utf-8")
+    headers ++ "\r\n" ++ dot_stuff(email.text_body) ++ "\r\n.\r\n"
+  end
+
+  doc "Build the SMTP envelope (MAIL FROM address, RCPT TO addresses including Bcc, and the full DATA payload with dot-stuffing applied) from an Email. Pure — performs no network I/O."
+  fn build_envelope(email) do
+    let rcpts = List.append(List.append(List.map(email.to, addr_only), List.map(email.cc, addr_only)), List.map(email.bcc, addr_only))
+    {
+      mail_from: addr_only(email.from),
+      rcpt_to:   rcpts,
+      data:      build_data(email)
+    }
+  end
+
+end

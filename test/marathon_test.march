@@ -11,6 +11,7 @@ mod Marathon.Test do
   import Marathon.Address
   import Marathon.Adapters.Mailgun
   import Marathon.Adapters.Local
+  import Marathon.Adapters.Smtp
   import Marathon.Mailer
 
 describe "Mail.Address.format" do
@@ -143,6 +144,42 @@ describe "Mail.Adapters.Local.deliver" do
     let r = Marathon.Adapters.Local.deliver(sample_email(), { base: "", domain: "", key: "", test_mode: false })
     let _ = Test.assert_ok(r, "local deliver returns Ok")
     Test.assert_true(true, "no network touched")
+  end
+
+end
+
+describe "Mail.Adapters.Smtp.build_envelope" do
+
+  test "renders RFC 5322 headers and dot-stuffs the body" do
+    let email = Marathon.Email.new()
+      |> Marathon.Email.from({ name: "Sender", address: "sender@example.com" })
+      |> Marathon.Email.to({ name: "", address: "to1@example.com" })
+      |> Marathon.Email.cc({ name: "", address: "cc1@example.com" })
+      |> Marathon.Email.subject("Test Subject")
+      |> Marathon.Email.text_body("Line one\n.\nLine three")
+    let env = Marathon.Adapters.Smtp.build_envelope(email)
+    Test.assert_eq_str(env.mail_from, "sender@example.com", "mail_from")
+    Test.assert_eq_int(List.length(env.rcpt_to), 2, "rcpt_to has to + cc")
+    Test.assert_eq_str(List.nth(env.rcpt_to, 0), "to1@example.com", "first rcpt")
+    Test.assert_eq_str(List.nth(env.rcpt_to, 1), "cc1@example.com", "second rcpt")
+    Test.assert_true(String.contains(env.data, "Subject: Test Subject\r\n"), "subject header present")
+    Test.assert_true(String.contains(env.data, "From: Sender <sender@example.com>\r\n"), "from header present")
+    Test.assert_true(String.contains(env.data, "To: to1@example.com\r\n"), "to header present")
+    -- a lone "." line must be dot-stuffed to ".." so it isn't read as the DATA terminator
+    Test.assert_true(String.contains(env.data, "\r\n..\r\n"), "dot-stuffed line present")
+    Test.assert_true(String.ends_with(env.data, "\r\n.\r\n"), "data ends with DATA terminator")
+  end
+
+  test "includes bcc in rcpt_to but never in headers" do
+    let email = Marathon.Email.new()
+      |> Marathon.Email.from({ name: "", address: "sender@example.com" })
+      |> Marathon.Email.to({ name: "", address: "to1@example.com" })
+      |> Marathon.Email.bcc({ name: "", address: "secret@example.com" })
+      |> Marathon.Email.subject("s")
+      |> Marathon.Email.text_body("b")
+    let env = Marathon.Adapters.Smtp.build_envelope(email)
+    Test.assert_eq_int(List.length(env.rcpt_to), 2, "rcpt_to has to + bcc")
+    Test.assert_false(String.contains(env.data, "secret@example.com"), "bcc address absent from headers/body")
   end
 
 end
