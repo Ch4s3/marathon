@@ -11,6 +11,7 @@ mod Marathon.Test do
   import Marathon.Address
   import Marathon.Adapters.Mailgun
   import Marathon.Adapters.Local
+  import Marathon.Mailer
 
 describe "Mail.Address.format" do
 
@@ -142,6 +143,31 @@ describe "Mail.Adapters.Local.deliver" do
     let r = Marathon.Adapters.Local.deliver(sample_email(), { base: "", domain: "", key: "", test_mode: false })
     let _ = Test.assert_ok(r, "local deliver returns Ok")
     Test.assert_true(true, "no network touched")
+  end
+
+end
+
+describe "Mail.Mailer.deliver adapter dispatch" do
+
+  test "Mailer.deliver routes to the named adapter" do
+    let email = Marathon.Email.new()
+      |> Marathon.Email.to({ name: "", address: "user@example.com" })
+      |> Marathon.Email.subject("hi")
+      |> Marathon.Email.text_body("hello")
+    let cfg = { base: "", domain: "", key: "", test_mode: false }
+    match Marathon.Mailer.deliver(email, "local", cfg) do
+    Ok(provider) -> assert (provider == "local")
+    Err(_) -> assert false
+    end
+  end
+
+  test "Mailer.deliver rejects an unrecognized adapter name with a clear error" do
+    let email = Marathon.Email.new()
+    let cfg = { base: "", domain: "", key: "", test_mode: false }
+    match Marathon.Mailer.deliver(email, "carrier-pigeon", cfg) do
+    Ok(_) -> assert false
+    Err(msg) -> assert (String.contains(msg, "carrier-pigeon"))
+    end
   end
 
 end
