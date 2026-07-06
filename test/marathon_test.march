@@ -1,0 +1,149 @@
+-- test/marathon_test.march
+-- Pure tests for the Swoosh-style Email value + Address (specs/email.md Phase A).
+mod Marathon.Test do
+
+  needs IO.Console
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+
+  import Test
+  import Marathon.Email
+  import Marathon.Address
+  import Marathon.Adapters.Mailgun
+  import Marathon.Adapters.Local
+
+describe "Mail.Address.format" do
+
+  test "renders 'Name <addr>' when named, bare address otherwise" do
+    Test.assert_eq_str(Marathon.Address.format({ name: "forge.pm", address: "no-reply@forge.pm" }),
+      "forge.pm <no-reply@forge.pm>", "named")
+    Test.assert_eq_str(Marathon.Address.format({ name: "", address: "u@x.com" }),
+      "u@x.com", "bare")
+  end
+
+end
+
+describe "Mail.Email builder pipeline" do
+
+  test "builds a full email via the pipe" do
+    let e = Marathon.Email.new()
+      |> Marathon.Email.from({ name: "forge.pm", address: "no-reply@forge.pm" })
+      |> Marathon.Email.to({ name: "", address: "u@x.com" })
+      |> Marathon.Email.subject("Confirm your account")
+      |> Marathon.Email.text_body("Visit /confirm/tok")
+      |> Marathon.Email.html_body("<p>Visit</p>")
+    Test.assert_eq_str(e.subject, "Confirm your account", "subject")
+    Test.assert_eq_str(e.from.address, "no-reply@forge.pm", "from")
+    Test.assert_eq_str(e.text_body, "Visit /confirm/tok", "text")
+    Test.assert_eq_str(e.html_body, "<p>Visit</p>", "html")
+    match e.to do
+    Cons(a, _) -> Test.assert_eq_str(a.address, "u@x.com", "first recipient")
+    Nil        -> Test.fail("expected a recipient")
+    end
+  end
+
+  test "to appends recipients (order preserved)" do
+    let e = Marathon.Email.new()
+      |> Marathon.Email.to({ name: "", address: "a@x.com" })
+      |> Marathon.Email.to({ name: "", address: "b@x.com" })
+    Test.assert_eq_int(List.length(e.to), 2, "two recipients")
+  end
+
+  test "strips CR/LF from the subject (header-injection guard)" do
+    let e = Marathon.Email.new() |> Marathon.Email.subject("Hi\r\nBcc: evil@x.com")
+    Test.assert_false(String.contains(e.subject, "\n"), "no LF in subject")
+    Test.assert_false(String.contains(e.subject, "\r"), "no CR in subject")
+  end
+
+  test "strips CR/LF from recipient + sender addresses at build time (invariant)" do
+    let e = Marathon.Email.new()
+      |> Marathon.Email.to({ name: "", address: "a@x.com\nBcc: evil@x.com" })
+      |> Marathon.Email.from({ name: "x\r\ny", address: "f@x.com" })
+    match e.to do
+    Cons(a, _) -> Test.assert_false(String.contains(a.address, "\n"), "no LF in stored to address")
+    Nil        -> Test.fail("expected a recipient")
+    end
+    Test.assert_false(String.contains(e.from.name, "\r"), "no CR in stored from name")
+  end
+
+  test "reply_to is None until set" do
+    let e0 = Marathon.Email.new()
+    Test.assert_none(e0.reply_to, "no reply_to by default")
+    let e1 = e0 |> Marathon.Email.reply_to({ name: "", address: "support@forge.pm" })
+    let rt = Test.assert_some(e1.reply_to, "reply_to set")
+    Test.assert_eq_str(rt.address, "support@forge.pm", "reply_to addr")
+  end
+
+end
+
+pfn sample_email() do
+  Marathon.Email.new()
+    |> Marathon.Email.from({ name: "forge.pm", address: "no-reply@forge.pm" })
+    |> Marathon.Email.to({ name: "", address: "u@x.com" })
+    |> Marathon.Email.subject("Confirm your account")
+    |> Marathon.Email.text_body("Visit now")
+end
+
+describe "Mail.Adapters.Mailgun.build_request" do
+
+  test "targets the /v3/<domain>/messages endpoint with basic auth" do
+    let cfg = { base: "https://api.mailgun.net", domain: "sbx.mailgun.org", key: "SECRET", test_mode: false }
+    let r = Marathon.Adapters.Mailgun.build_request(sample_email(), cfg)
+    Test.assert_eq_str(r.url, "https://api.mailgun.net/v3/sbx.mailgun.org/messages", "endpoint url")
+    Test.assert_eq_str(r.auth, "Basic " ++ Base64.encode(Bytes.from_string("api:SECRET")), "basic auth header")
+  end
+
+  test "encodes from/to/subject/text into the urlencoded body" do
+    let cfg = { base: "https://api.mailgun.net", domain: "d", key: "k", test_mode: false }
+    let r = Marathon.Adapters.Mailgun.build_request(sample_email(), cfg)
+    Test.assert_true(String.contains(r.body, "from=forge.pm"), "from present (percent-encoded)")
+    Test.assert_true(String.contains(r.body, "to=u%40x.com"), "to percent-encoded")
+    Test.assert_true(String.contains(r.body, "subject=Confirm"), "subject present")
+    Test.assert_true(String.contains(r.body, "text=Visit"), "text present")
+  end
+
+  test "omits html when unset and joins multiple recipients with a comma" do
+    let e = Marathon.Email.new()
+      |> Marathon.Email.to({ name: "", address: "a@x.com" })
+      |> Marathon.Email.to({ name: "", address: "b@x.com" })
+      |> Marathon.Email.text_body("x")
+    let r = Marathon.Adapters.Mailgun.build_request(e, { base: "https://api.mailgun.net", domain: "d", key: "k", test_mode: false })
+    Test.assert_false(String.contains(r.body, "html="), "no html field when empty")
+    Test.assert_true(String.contains(r.body, "a%40x.com") && String.contains(r.body, "b%40x.com"), "both recipients present")
+  end
+
+  test "normalizes a trailing slash in base (no double slash in URL)" do
+    let r = Marathon.Adapters.Mailgun.build_request(sample_email(), { base: "https://api.mailgun.net/", domain: "d", key: "k", test_mode: false })
+    Test.assert_eq_str(r.url, "https://api.mailgun.net/v3/d/messages", "trailing slash normalized")
+  end
+
+  test "validate rejects an empty recipient list and a missing body" do
+    let no_to   = Marathon.Email.new() |> Marathon.Email.text_body("hi")
+    let no_body = Marathon.Email.new() |> Marathon.Email.to({ name: "", address: "a@x.com" })
+    let ok      = Marathon.Email.new() |> Marathon.Email.to({ name: "", address: "a@x.com" }) |> Marathon.Email.text_body("hi")
+    Test.assert_eq_str(Test.assert_err(Marathon.Adapters.Mailgun.validate(no_to), "no to"), "no recipient", "empty to rejected")
+    Test.assert_eq_str(Test.assert_err(Marathon.Adapters.Mailgun.validate(no_body), "no body"), "no body", "missing body rejected")
+    let _ = Test.assert_ok(Marathon.Adapters.Mailgun.validate(ok), "valid email accepted")
+    Test.assert_true(true, "ok")
+  end
+
+  test "test_mode adds o:testmode=yes (Mailgun accepts but does not deliver)" do
+    let req_on  = Marathon.Adapters.Mailgun.build_request(sample_email(), { base: "https://api.mailgun.net", domain: "d", key: "k", test_mode: true })
+    let req_off = Marathon.Adapters.Mailgun.build_request(sample_email(), { base: "https://api.mailgun.net", domain: "d", key: "k", test_mode: false })
+    Test.assert_true(String.contains(req_on.body, "o%3Atestmode=yes"), "testmode present when on")
+    Test.assert_false(String.contains(req_off.body, "testmode"), "no testmode when off")
+  end
+
+end
+
+describe "Mail.Adapters.Local.deliver" do
+
+  test "returns Ok without sending (the dev/test default)" do
+    let r = Marathon.Adapters.Local.deliver(sample_email(), { base: "", domain: "", key: "", test_mode: false })
+    let _ = Test.assert_ok(r, "local deliver returns Ok")
+    Test.assert_true(true, "no network touched")
+  end
+
+end
+
+end

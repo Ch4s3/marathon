@@ -1,0 +1,10 @@
+[package]
+name = "marathon"
+version = "0.1.0"
+type = "lib"
+description = "Provider-agnostic email composition + delivery (SMTP, Mailgun) for March"
+author = ""
+license = ""
+
+[deps]
+http_client = { path = "/Users/80197052/code/http_client" }

@@ -1,0 +1,15 @@
+-- Local (dev) adapter (specs/email.md §4). Logs the email instead of sending it,
+-- so dev and the test suite never touch the network or need Mailgun credentials.
+-- The default adapter unless MAIL_ADAPTER=mailgun. Part of the future mail library.
+mod Marathon.Adapters.Local do
+
+  needs IO.Console
+
+doc "\"Deliver\" by logging a one-line summary. Always Ok(\"local\"). cfg is ignored (accepted for a uniform adapter interface)."
+fn deliver(email, _cfg) do
+  let to = String.join(List.map(email.to, fn a -> a.address), ",")
+  let _  = println("[mail:local] to=" ++ to ++ " subject=" ++ email.subject)
+  Ok("local")
+end
+
+end

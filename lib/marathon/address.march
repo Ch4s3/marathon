@@ -1,0 +1,18 @@
+-- An email address with an optional display name (specs/email.md §3). Part of the
+-- provider-agnostic mail core intended for extraction into a `mail` library.
+mod Marathon.Address do
+
+doc "Render an address as an RFC 5322 mailbox: \"Name <addr>\" when a name is present, or the bare address otherwise. CR/LF are stripped from both parts (header-injection guard, specs/email.md §7)."
+fn format(a) do
+  let name = strip_crlf(a.name)
+  let addr = strip_crlf(a.address)
+  if String.byte_size(name) == 0 do addr
+  else name ++ " <" ++ addr ++ ">" end
+end
+
+doc "Remove CR and LF from a header-bound string so a crafted value can't inject additional email headers."
+fn strip_crlf(s) do
+  String.replace_all(String.replace_all(s, "\r", ""), "\n", "")
+end
+
+end

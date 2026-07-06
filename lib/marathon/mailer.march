@@ -1,0 +1,23 @@
+-- The Mailer: one deliver/1 seam that dispatches to the configured adapter
+-- (specs/email.md §4). This is the interface the app's flows call; swapping
+-- providers is a config change, never a call-site change. Part of the future
+-- mail library (the app keeps only its templates + flow wiring).
+mod Marathon.Mailer do
+
+  needs IO.Console
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+
+  import Marathon.Adapters.Mailgun
+  import Marathon.Adapters.Local
+
+doc "Deliver an Email via the named adapter (\"local\" | \"mailgun\") with its config record. Callers own reading their own env vars / config into `cfg` — see each adapter's `deliver` doc for its expected cfg shape."
+fn deliver(email, adapter_name, cfg) do
+  match adapter_name do
+  "local"   -> Marathon.Adapters.Local.deliver(email, cfg)
+  "mailgun" -> Marathon.Adapters.Mailgun.deliver(email, cfg)
+  other     -> Err("Mailer: unrecognized adapter: " ++ other)
+  end
+end
+
+end

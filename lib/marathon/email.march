@@ -1,0 +1,83 @@
+-- The email value + a Swoosh-style pure builder pipeline (specs/email.md §3).
+-- Provider-agnostic; part of the mail core intended for extraction into a library.
+--
+--   Email.new()
+--     |> Email.from({name: "forgepm.org", address: "no-reply@forgepm.org"})
+--     |> Email.to({name: "", address: "user@x.com"})
+--     |> Email.subject("Confirm your account")
+--     |> Email.text_body("...")
+mod Marathon.Email do
+
+  import Marathon.Address
+
+-- The email value. Nominal (declared) so `{ email with f: v }` preserves the full
+-- Email type through the builder pipeline instead of inferring partial rows.
+-- Addresses are STRUCTURAL records ({name, address}) rather than a nominal type,
+-- so bare `{name: ..., address: ...}` literals unify everywhere (a nominal Addr
+-- made cross-module literals fail to coerce — "expected Addr but got Addr").
+type Email = {
+  from:      { name: String, address: String },
+  to:        List({ name: String, address: String }),
+  cc:        List({ name: String, address: String }),
+  bcc:       List({ name: String, address: String }),
+  subject:   String,
+  text_body: String,
+  html_body: String,
+  reply_to:  Option({ name: String, address: String }),
+  headers:   List((String, String))
+}
+
+doc "An empty email: blank from, empty recipient lists and bodies, no reply_to. Fill via the builders."
+fn new() : Email do
+  {
+    from:      { name: "", address: "" },
+    to:        [],
+    cc:        [],
+    bcc:       [],
+    subject:   "",
+    text_body: "",
+    html_body: "",
+    reply_to:  None,
+    headers:   []
+  }
+end
+
+-- Strip CR/LF from an address at construction so the Email value's invariant is
+-- "no CR/LF in any field, ever" — independent of which adapter reads it later
+-- (belt-and-suspenders with the Mailgun path's urlencoding; the guarantee any
+-- future adapter/logger relies on). Review finding #3/#4.
+pfn clean_addr(a) do
+  { name: Marathon.Address.strip_crlf(a.name), address: Marathon.Address.strip_crlf(a.address) }
+end
+
+doc "Set the sender."
+fn from(email : Email, addr : { name: String, address: String }) : Email do { email with from: clean_addr(addr) } end
+
+doc "Append a To recipient (order preserved)."
+fn to(email : Email, addr : { name: String, address: String }) : Email do { email with to: List.append(email.to, [clean_addr(addr)]) } end
+
+doc "Append a Cc recipient."
+fn cc(email : Email, addr : { name: String, address: String }) : Email do { email with cc: List.append(email.cc, [clean_addr(addr)]) } end
+
+doc "Append a Bcc recipient."
+fn bcc(email : Email, addr : { name: String, address: String }) : Email do { email with bcc: List.append(email.bcc, [clean_addr(addr)]) } end
+
+doc "Set the subject. CR/LF are stripped (header-injection guard, specs/email.md §7)."
+fn subject(email : Email, s : String) : Email do { email with subject: Marathon.Address.strip_crlf(s) } end
+
+doc "Set the plain-text body."
+fn text_body(email : Email, body : String) : Email do { email with text_body: body } end
+
+doc "Set the HTML body."
+fn html_body(email : Email, body : String) : Email do { email with html_body: body } end
+
+doc "Set the Reply-To address."
+fn reply_to(email : Email, addr : { name: String, address: String }) : Email do { email with reply_to: Some(clean_addr(addr)) } end
+
+doc "Add a raw header (name, value). CR/LF are stripped from both."
+fn header(email : Email, name : String, value : String) : Email do
+  { email with headers: List.append(email.headers,
+      [(Marathon.Address.strip_crlf(name), Marathon.Address.strip_crlf(value))]) }
+end
+
+end

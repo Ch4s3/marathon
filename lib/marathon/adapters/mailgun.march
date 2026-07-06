@@ -1,0 +1,80 @@
+-- Mailgun adapter (specs/email.md §5), modeled on Swoosh.Adapters.Mailgun.
+-- build_request is PURE — it turns an Email + config into the exact HTTP request
+-- parts (URL, Basic-auth header, urlencoded body), so the whole Mailgun contract
+-- is unit-tested with no network. The IO send lives in deliver/2 (Phase C).
+-- Provider-specific but self-contained — part of the future mail library.
+mod Marathon.Adapters.Mailgun do
+
+  needs IO.NetConnect       -- via HttpClient.Client (the TCP socket under TLS)
+  needs IO.NetConnect.TLS   -- via HttpClient.Client (the HTTPS POST)
+
+  import Marathon.Address
+  import HttpClient.Client
+
+doc "Turn an Email + config ({base, domain, key}) into Mailgun's HTTP request parts: { url, auth, body }. url is {base}/v3/{domain}/messages; auth is HTTP Basic for 'api:<key>'; body is the urlencoded message form (from/to/subject/text/html + optional cc/bcc/Reply-To). Pure — no network."
+fn build_request(email, cfg) do
+  {
+    url:  no_trailing_slash(cfg.base) ++ "/v3/" ++ cfg.domain ++ "/messages",
+    auth: "Basic " ++ Base64.encode(Bytes.from_string("api:" ++ cfg.key)),
+    body: Uri.encode_query(form_pairs(email, cfg))
+  }
+end
+
+-- Drop one trailing "/" so MAILGUN_BASE="https://api.mailgun.net/" doesn't yield
+-- a double slash before /v3 (review finding #8).
+pfn no_trailing_slash(s) do
+  if String.ends_with(s, "/") do String.slice_bytes(s, 0, String.byte_size(s) - 1) else s end
+end
+
+doc "Validate an Email is sendable BEFORE hitting Mailgun (review finding #6/#7): at least one recipient and at least one body (text or html). Ok(()) or Err(\"no recipient\" | \"no body\")."
+fn validate(email) do
+  if List.length(email.to) == 0 do Err("no recipient")
+  else if String.byte_size(email.text_body) == 0 && String.byte_size(email.html_body) == 0 do Err("no body")
+  else Ok(())
+  end end
+end
+
+doc "Send an Email via Mailgun's HTTP API over march's native HTTPS client (HttpClient.Client — no more curl shell-out, now that compiled TLS works). Returns Ok(response body incl. the message id) on a 2xx, else Err with Mailgun's message. Success is gated on the real HTTP status code, not on the body happening to contain \"id\"; the api key rides the Authorization header, never the returned error string. build_request stays the pure, tested core; only the transport differs."
+fn deliver(email, cfg) do
+  match validate(email) do
+  Err(why) -> Err("mailgun: " ++ why)
+  Ok(_) ->
+    let r = build_request(email, cfg)
+    let headers = [("Authorization", r.auth),
+                   ("Content-Type", "application/x-www-form-urlencoded")]
+    match HttpClient.Client.request("POST", r.url, headers, r.body) do
+    Err(e)    -> Err("mailgun: " ++ e)
+    Ok(resp)  ->
+      if resp.status >= 200 && resp.status < 300 do Ok(resp.body)
+      else Err("mailgun rejected (" ++ int_to_string(resp.status) ++ "): " ++ resp.body)
+      end
+    end
+  end
+end
+
+pfn addr_list(addrs) do
+  String.join(List.map(addrs, fn a -> Marathon.Address.format(a)), ",")
+end
+
+-- Build the message form as (key, value) pairs; optional fields are appended only
+-- when present (Mailgun requires at least one of text/html).
+pfn form_pairs(email, cfg) do
+  let base = [
+    ("from",    Marathon.Address.format(email.from)),
+    ("to",      addr_list(email.to)),
+    ("subject", email.subject)
+  ]
+  let p1 = if String.byte_size(email.text_body) > 0 do List.append(base, [("text", email.text_body)]) else base end
+  let p2 = if String.byte_size(email.html_body) > 0 do List.append(p1, [("html", email.html_body)]) else p1 end
+  let p3 = if List.length(email.cc)  > 0 do List.append(p2, [("cc",  addr_list(email.cc))])  else p2 end
+  let p4 = if List.length(email.bcc) > 0 do List.append(p3, [("bcc", addr_list(email.bcc))]) else p3 end
+  let p5 = match email.reply_to do
+           Some(a) -> List.append(p4, [("h:Reply-To", Marathon.Address.format(a))])
+           None    -> p4
+           end
+  -- Mailgun test mode: fully validate + return an id but DON'T deliver. Used to
+  -- verify the integration live without sending real mail (specs/email.md §9 F).
+  if cfg.test_mode do List.append(p5, [("o:testmode", "yes")]) else p5 end
+end
+
+end

@@ -1,0 +1,5 @@
+-- Root module for the `marathon` package. Provider-agnostic email
+-- composition + delivery (SMTP, Mailgun) for March; see Marathon.Email,
+-- Marathon.Address, Marathon.Mailer, Marathon.Adapters.Local, Marathon.Adapters.Mailgun.
+mod Marathon do
+end
