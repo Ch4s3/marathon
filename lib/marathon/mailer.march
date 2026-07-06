@@ -1,7 +1,7 @@
--- The Mailer: one deliver/1 seam that dispatches to the configured adapter
--- (specs/email.md §4). This is the interface the app's flows call; swapping
--- providers is a config change, never a call-site change. Part of the future
--- mail library (the app keeps only its templates + flow wiring).
+-- The Mailer: one deliver/3 seam that dispatches to the named adapter.
+-- Callers pass the adapter name and its config explicitly (Marathon reads
+-- no env vars itself) — see README.md for the recommended thin env-var
+-- glue pattern for an app that wants MAIL_ADAPTER-style configuration.
 mod Marathon.Mailer do
 
   needs IO.Console
