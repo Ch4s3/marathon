@@ -187,6 +187,24 @@ mod Marathon.Adapters.Smtp do
   store (the normal production case); Some(path) trusts a specific CA/
   self-signed cert instead (private relays, or tests against a fake server).
   Returns Ok("smtp") on success, Err(reason) otherwise.
+
+  **KNOWN BROKEN IN COMPILED MODE:** calling this in a `--compile`d binary
+  SIGSEGVs today, deterministically, on the first `Tls.write` after a
+  successful STARTTLS handshake — a March compiler bug, not a bug in this
+  adapter (`lib/tir/llvm_emit.ml:827` misdeclares `Tls.write`'s return type
+  as `TUnit` instead of the `Result(Int, String)` it actually returns, so
+  codegen dereferences a fabricated fake pointer instead of the real
+  returned value). This is not a cosmetic or "worth fixing eventually"
+  issue: it is a blocking defect that makes `deliver`'s real-transport path
+  (`deliver_over_fd` → `tls_io`) presently non-functional end-to-end when
+  compiled. It does NOT affect the interpreter, and it does NOT affect the
+  command-sequence logic itself (`check_response`/`send_cmd`/`send_rcpts`/
+  `send_envelope`/`deliver_over_tls`), which is transport-agnostic and fully
+  covered via the in-memory fake `io` in `test/marathon_test.march`. Do not
+  rely on this adapter for real compiled delivery until the upstream
+  compiler bug is fixed — tracked as a compiler-level defect, out of this
+  library's scope to fix directly (see the module-level comment above
+  `check_response` for full root-cause detail).
   """
   fn deliver(email, cfg) do
     if String.byte_size(cfg.host) == 0 do

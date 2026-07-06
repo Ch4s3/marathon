@@ -215,8 +215,11 @@ end
 -- deterministic. Smtp.deliver's own socket-connect/STARTTLS/TLS-handshake
 -- wiring (deliver_over_fd) is exercised separately by the empty-host test
 -- below (its one pure branch) and is otherwise covered manually/in
--- production; re-adding a real-transport integration test is tracked as
--- follow-up work, not blocking here (see specs/todos.md).
+-- production; re-adding a real-transport integration test is a genuine
+-- follow-up, not blocking here, but it's gated on the compiler bug described
+-- above (Tls.write's misdeclared return type) actually getting fixed first —
+-- tracked in forgepm's task-4-report.md rather than a specs/todos.md file
+-- (marathon has no specs/ directory of its own).
 
 -- March has no stdlib Ref/Cell — mutable local state exposed to March code
 -- goes through Vault (stdlib/vault.march), an ETS-like in-memory KV table
