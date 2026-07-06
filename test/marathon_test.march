@@ -77,6 +77,22 @@ describe "Mail.Email builder pipeline" do
     Test.assert_eq_str(rt.address, "support@forge.pm", "reply_to addr")
   end
 
+  test "header appends a raw (name, value) pair, stripping CR/LF from both" do
+    let e0 = Marathon.Email.new()
+    Test.assert_eq_int(List.length(e0.headers), 0, "no headers by default")
+    let e1 = e0 |> Marathon.Email.header("X-Mailer", "march\r\ninjected: evil")
+    Test.assert_eq_int(List.length(e1.headers), 1, "one header appended")
+    match e1.headers do
+    Cons((name, value), _) ->
+      Test.assert_eq_str(name, "X-Mailer", "header name")
+      Test.assert_false(String.contains(value, "\r"), "no CR in header value")
+      Test.assert_false(String.contains(value, "\n"), "no LF in header value")
+    Nil -> Test.fail("expected a header")
+    end
+    let e2 = e1 |> Marathon.Email.header("X-Priority", "1")
+    Test.assert_eq_int(List.length(e2.headers), 2, "headers accumulate in order")
+  end
+
 end
 
 pfn sample_email() do
@@ -400,6 +416,38 @@ describe "Mail.Mailer.deliver adapter dispatch" do
     match Marathon.Mailer.deliver(email, "carrier-pigeon", cfg) do
     Ok(_) -> assert false
     Err(msg) -> assert (String.contains(msg, "carrier-pigeon"))
+    end
+  end
+
+  -- Mailgun.deliver's own HTTP-status branching (2xx vs not, plus the
+  -- network-Err branch of HttpClient.Client.request) is NOT covered here —
+  -- same accepted-gap category as Smtp's deliver_over_fd: HttpClient.Client
+  -- has no injectable `io` seam (unlike Smtp's post-Task-4 redesign), so
+  -- exercising it for real would require either a live network call or a
+  -- real local HTTP server via task_spawn+tcp_listen/tcp_accept, which hits
+  -- the same interpreter eager-task_spawn hang under `forge test --coverage`
+  -- that Task 4 hit for SMTP (confirmed: HttpClient.Client's plain-HTTP path
+  -- still routes through blocking tcp_connect/tcp_accept builtins — the
+  -- hazard is the accept/connect rendezvous, not the TLS layer). What IS
+  -- reachable without any network is the pre-flight `validate` gate, which
+  -- both `Mailgun.deliver` and (transitively) `Mailer.deliver("mailgun", …)`
+  -- check before ever building a request or touching HttpClient.Client —
+  -- covered below.
+  test "Mailer.deliver routes to mailgun and surfaces its pre-flight validation error (no network touched)" do
+    let email = Marathon.Email.new()  -- no recipient, no body: validate() fails first
+    let cfg = { base: "https://api.mailgun.net", domain: "d", key: "k", test_mode: false }
+    match Marathon.Mailer.deliver(email, "mailgun", cfg) do
+    Ok(_)    -> assert false
+    Err(msg) -> assert (String.contains(msg, "mailgun: no recipient"))
+    end
+  end
+
+  test "Mailgun.deliver itself surfaces the same pre-flight validation error (Err(why) branch)" do
+    let email = Marathon.Email.new() |> Marathon.Email.to({ name: "", address: "a@x.com" })  -- has recipient, no body
+    let cfg = { base: "https://api.mailgun.net", domain: "d", key: "k", test_mode: false }
+    match Marathon.Adapters.Mailgun.deliver(email, cfg) do
+    Ok(_)    -> assert false
+    Err(msg) -> assert (String.contains(msg, "mailgun: no body"))
     end
   end
 
