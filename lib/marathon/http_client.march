@@ -12,7 +12,7 @@
 -- the Mailgun adapter's HTTPS transport.
 mod Marathon.HttpClient do
 
-  needs IO.NetConnect       -- tcp_connect (the plain TCP socket under the TLS)
+  needs IO.NetConnect       -- Socket.connect (the plain TCP socket under the TLS)
   needs IO.NetConnect.TLS   -- Tls.client_ctx / connect / read / write
 
 -- ── Pure request/response codec ──────────────────────────────────────────
@@ -148,46 +148,61 @@ pfn path_or_root(path, query) do
   if String.byte_size(query) > 0 do p ++ "?" ++ query else p end
 end
 
+-- Read a plain-TCP response to EOF (the request sends `Connection: close`), as
+-- read_chunks does for TLS. clean_eof is true only on a clean close (Ok("")).
+pfn recv_chunks(s, acc) do
+  match Socket.recv(s, 65536) do
+  Err(_)    -> (acc, false)
+  Ok(chunk) -> if String.byte_size(chunk) == 0 do (acc, true) else recv_chunks(s, Cons(chunk, acc)) end
+  end
+end
+
+-- Open the TCP connection. A refused capability check (the caller's launch
+-- authority does not cover IO.NetConnect to this host) is an Err like any other
+-- transport failure, not a panic.
+pfn open_socket(host, port) do
+  match Socket.connect(host, port) do
+  Err(refused) -> Err("http: connect " ++ host ++ ":" ++ int_to_string(port) ++ ": " ++ Authority.describe(refused))
+  Ok(Err(e))   -> Err("http: connect " ++ host ++ ":" ++ int_to_string(port) ++ ": " ++ Socket.error_message(e))
+  Ok(Ok(s))    -> Ok(s)
+  end
+end
+
 -- Plain HTTP over raw TCP (for http:// — the registry client's --insecure/local-dev
--- path). Uses tcp_recv_http, which reads a complete Content-Length-framed response.
+-- path). Reads to EOF; finalize enforces Content-Length / clean-close framing.
 pfn send_plain(method, host, port, full_path, headers, body) do
-  match tcp_connect(host, port) do
-  Err(m) -> Err("http: connect " ++ host ++ ":" ++ int_to_string(port) ++ ": " ++ m)
-  Ok(fd) ->
-    match tcp_send_all(fd, build_request(method, full_path, host, headers, body)) do
+  match open_socket(host, port) do
+  Err(m) -> Err(m)
+  Ok(s) ->
+    match Socket.write(s, build_request(method, full_path, host, headers, body)) do
     Err(e) -> do
-      tcp_close(fd)
-      Err("http: write failed: " ++ e)
+      let _ = Socket.close(s)
+      Err("http: write failed: " ++ Socket.error_message(e))
     end
     Ok(_) ->
-      match tcp_recv_http(fd, 16777216) do
-      Err(e) -> do
-        tcp_close(fd)
-        Err("http: read failed: " ++ e)
-      end
-      Ok(raw) -> do
-        tcp_close(fd)
-        finalize(method, raw, true)
+      match recv_chunks(s, Nil) do
+      (rev, clean) -> do
+        let _ = Socket.close(s)
+        finalize(method, String.join(List.reverse(rev), ""), clean)
       end
       end
     end
   end
 end
 
--- Send the request over an established TLS connection, read the response, tear down.
-pfn send_over(conn, fd, method, full_path, host, headers, body) do
+-- Send the request over an established TLS connection, read the response, tear
+-- down. Tls.close closes the TCP connection under it too.
+pfn send_over(conn, method, full_path, host, headers, body) do
   let req = build_request(method, full_path, host, headers, body)
   match Tls.write(conn, req) do
   Err(e) -> do
     Tls.close(conn)
-    tcp_close(fd)
     Err("http: write failed: " ++ Tls.error_to_string(e))
   end
   Ok(_) -> do
     match read_raw(conn) do
     (raw, clean) -> do
       Tls.close(conn)
-      tcp_close(fd)
       finalize(method, raw, clean)
     end
     end
@@ -198,17 +213,18 @@ end
 -- Establish TLS and send over it (https://).
 pfn send_tls(method, host, port, full_path, headers, body) do
   match Tls.client_ctx(Tls.default_client_config()) do
-  Err(e) -> Err("http: tls ctx: " ++ Tls.error_to_string(e))
-  Ok(ctx) ->
-    match tcp_connect(host, port) do
-    Err(m) -> Err("http: connect " ++ host ++ ":" ++ int_to_string(port) ++ ": " ++ m)
-    Ok(fd) ->
-      match Tls.connect(fd, ctx, host) do
+  Err(refused) -> Err("http: tls ctx: " ++ Authority.describe(refused))
+  Ok(Err(e))   -> Err("http: tls ctx: " ++ Tls.error_to_string(e))
+  Ok(Ok(ctx))  ->
+    match open_socket(host, port) do
+    Err(m) -> Err(m)
+    Ok(s) ->
+      match Tls.connect(s, ctx, host) do
       Err(e) -> do
-        tcp_close(fd)
+        let _ = Socket.close(s)
         Err("http: handshake: " ++ Tls.error_to_string(e))
       end
-      Ok(conn) -> send_over(conn, fd, method, full_path, host, headers, body)
+      Ok(conn) -> send_over(conn, method, full_path, host, headers, body)
       end
     end
   end

@@ -245,7 +245,7 @@ end
 -- literal name) so successive tests' logs/queues don't share a table.
 doc "Build a scripted in-memory `io` (Smtp's read/write record shape) backed by a fresh Vault table `vault_name`. `io.read` pops the next response off `responses` in order (Err once exhausted); `io.write` appends the written string to a growing log. Returns { io, log: fn () -> List(String) } — call `log()` after the exchange to inspect everything written."
 pfn fake_conn_io(vault_name : String, responses : List(String)) do
-  let t = Vault.new(vault_name)
+  let t = Authority.must(Vault.new(vault_name))
   Vault.set(t, "remaining", responses)
   Vault.set(t, "log", Nil)
   let io = {

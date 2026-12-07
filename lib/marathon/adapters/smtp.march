@@ -71,6 +71,9 @@ mod Marathon.Adapters.Smtp do
   -- must be mapped to String *before* the `let?` line (via Result.map_err),
   -- not inside a `match` after the fact.
   pfn sock(r) do Result.map_err(r, fn e -> "smtp: " ++ Socket.error_message(e)) end
+  -- A refused capability check (the outer Result of Socket.connect /
+  -- Tls.client_ctx since March 0.8.0) is a delivery error, not a panic.
+  pfn refused(r) do Result.map_err(r, fn e -> "smtp: " ++ Authority.describe(e)) end
   pfn tls(r, prefix : String) do Result.map_err(r, fn e -> "smtp: " ++ prefix ++ Tls.error_to_string(e)) end
 
   -- ── Command-sequence layer: generic over `io`, not hardcoded to Tls ────
@@ -173,7 +176,8 @@ mod Marathon.Adapters.Smtp do
     let? _ehlo_resp = sock(Socket.recv(fd, 4096))
     let? _ = sock(Socket.write(fd, "STARTTLS\r\n"))
     let? _starttls_resp = sock(Socket.recv(fd, 4096))
-    let? ctx = tls(Tls.client_ctx(client_tls_config(cfg)), "tls ctx: ")
+    let? ctx_r = refused(Tls.client_ctx(client_tls_config(cfg)))
+    let? ctx = tls(ctx_r, "tls ctx: ")
     let? conn = tls(Tls.connect(fd, ctx, cfg.host), "tls handshake: ")
     let result = deliver_over_tls(tls_io(conn), cfg, env)
     Tls.close(conn)
@@ -212,10 +216,13 @@ mod Marathon.Adapters.Smtp do
     else
       let env = build_envelope(email)
       match Socket.connect(cfg.host, cfg.port) do
-      Err(e) -> Err("smtp: " ++ Socket.error_message(e))
-      Ok(fd) ->
+      Err(e)      -> Err("smtp: " ++ Authority.describe(e))
+      Ok(Err(e))  -> Err("smtp: " ++ Socket.error_message(e))
+      Ok(Ok(fd))  ->
         let result = deliver_over_fd(fd, cfg, env)
-        Socket.close(fd)
+        -- After a successful STARTTLS handshake the TlsConn owns the socket
+        -- and Tls.close has closed it; this close is then a no-op Err(Closed).
+        let _ = Socket.close(fd)
         result
       end
     end
